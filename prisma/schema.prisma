@@ -1,0 +1,167 @@
+
+import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { prisma } from "@/lib/db";
+import { getCollectionStatus } from "@/lib/payment";
+import { setAccessCookie } from "@/lib/auth";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET() {
+  try {
+    // 1. Identify the customer's payment session.
+    const cookieStore = await cookies();
+    const sessionId = cookieStore.get("payment_session")?.value;
+
+    if (!sessionId) {
+      return NextResponse.json(
+        {
+          success: false,
+          paid: false,
+          message: "No payment session found.",
+        },
+        { status: 401 }
+      );
+    }
+
+    // 2. Find the session in our database.
+    const session = await prisma.paymentSession.findUnique({
+      where: { sessionId },
+    });
+
+    if (!session) {
+      return NextResponse.json(
+        {
+          success: false,
+          paid: false,
+          message: "Payment session not found.",
+        },
+        { status: 404 }
+      );
+    }
+
+    // 3. Restore access for a previously verified payment.
+    if (session.status === "PAID") {
+      await setAccessCookie(sessionId);
+
+      return NextResponse.json({
+        success: true,
+        paid: true,
+        status: "PAID",
+        message: "Payment already confirmed.",
+      });
+    }
+
+    // 4. Do not check NuruPay until the collection ID exists.
+    const collectionId = session.nurupayCollectionId;
+
+    if (!collectionId) {
+      return NextResponse.json({
+        success: true,
+        paid: false,
+        status: session.status,
+        message: "Payment is still being initialized.",
+      });
+    }
+
+    // 5. Retrieve the payment status directly from NuruPay.
+    const result = await getCollectionStatus(collectionId);
+    const payment = result.data ?? result;
+
+    const providerStatus =
+      typeof payment.status === "string"
+        ? payment.status.toLowerCase()
+        : "";
+
+    // 6. Handle failed or expired payments.
+    if (providerStatus === "failed" || providerStatus === "expired") {
+      const newStatus =
+        providerStatus === "failed" ? "FAILED" : "EXPIRED";
+
+      await prisma.paymentSession.update({
+        where: { sessionId },
+        data: { status: newStatus },
+      });
+
+      return NextResponse.json({
+        success: true,
+        paid: false,
+        status: newStatus,
+        message:
+          providerStatus === "failed"
+            ? "Payment failed. Please try again."
+            : "Payment expired. Please start a new payment.",
+      });
+    }
+
+    // 7. Only proceed for NuruPay's documented success status.
+    if (providerStatus !== "succeeded") {
+      return NextResponse.json({
+        success: true,
+        paid: false,
+        status: session.status,
+        message: "Payment has not been confirmed yet.",
+      });
+    }
+
+    // 8. Verify amount and currency before granting access.
+    const providerAmount = Number(payment.amount);
+    const providerCurrency =
+      typeof payment.currency === "string"
+        ? payment.currency.toUpperCase()
+        : "";
+
+    if (
+      !Number.isSafeInteger(providerAmount) ||
+      providerAmount !== session.amount ||
+      providerCurrency !== session.currency.toUpperCase()
+    ) {
+      console.error("NuruPay payment details do not match session:", {
+        sessionId,
+        expectedAmount: session.amount,
+        receivedAmount: payment.amount,
+        expectedCurrency: session.currency,
+        receivedCurrency: payment.currency,
+      });
+
+      return NextResponse.json(
+        {
+          success: false,
+          paid: false,
+          message: "Payment details could not be verified.",
+        },
+        { status: 502 }
+      );
+    }
+
+    // 9. Save the confirmed payment before granting access.
+    await prisma.paymentSession.update({
+      where: { sessionId },
+      data: {
+        status: "PAID",
+        paidAt: session.paidAt ?? new Date(),
+      },
+    });
+
+    await setAccessCookie(sessionId);
+
+    return NextResponse.json({
+      success: true,
+      paid: true,
+      status: "PAID",
+      message: "Payment confirmed. Access granted.",
+    });
+  } catch (error) {
+    console.error("Payment status check failed:", error);
+
+    return NextResponse.json(
+      {
+        success: false,
+        paid: false,
+        message: "Unable to verify payment right now.",
+      },
+      { status: 502 }
+    );
+  }
+}
