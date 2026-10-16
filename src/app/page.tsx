@@ -29,7 +29,7 @@ function trackMetaEvent(
 }
 
 const PAYMENT_AMOUNT = 1000;
-const PAYMENT_POPUP_DELAY_MS =8_000;
+const PAYMENT_POPUP_DELAY_MS =15_000;
 
 const videos = [
   {
